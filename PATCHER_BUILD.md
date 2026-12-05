@@ -204,3 +204,38 @@ byte-identical, `__libloader_init` present in classes.dex (3 refs).
 **Recovery for the v1.0 run:** the finished patched APK may already be in
 the app's cache — with root:
 `su -c "cp /data/data/com.sans.patchloader/cache/patch/patched.apk /sdcard/Download/"`
+
+## v1.1 delivery (2026-12-04 ~21:21 EST)
+
+- CI run #5 GREEN (commit 8be1e3a6). Artifact SansPatcher-debug, sha256
+  0b7981cb1e396c06f4ab1adaab5b8b84de08ebc07abe0949c77384bff584a345.
+- APK: SansPatcher-debug-v11.apk, 6,477,266 bytes, md5
+  318351b380be370486d434cafc1f0877, package com.sans.patchloader,
+  versionCode 2 / versionName 1.1, debug-signed.
+- Delivered via https://buzzheavier.com/vzvi9qsqy9ml (expires 2026-12-09).
+- On-device test of v1.1 pending: install over v1.0, patch the 1 GB GS APK
+  + a .so, install patched APK, launch, multiplayer.
+
+## v1.2 — install button crash fix (2026-12-04 ~21:29 EST)
+
+**The crash:** sans patched fine with v1.1, then tapped "Install patched
+APK" and the app died instantly — nothing opened. The v1.1 path handed
+the patched APK to the system installer as an ACTION_VIEW intent with a
+MediaStore `content://` URI; the `startActivity` itself threw on the
+Quest (the Quest installer does not resolve that URI the way stock
+Android does), uncaught, instant crash on tap.
+
+**Fix (v1.2):** install goes through a `PackageInstaller` session
+instead — the APK streams into the session in 64 KB chunks from the
+MediaStore URI, no URI is ever handed to another app, and the system
+still shows its normal install confirmation (via `InstallStatusReceiver`,
+which also reports success/failure with a toast). If session creation
+itself throws, it falls back to the old VIEW intent, now wrapped so a
+refusal lands in the log instead of crashing. Manifest gains
+`REQUEST_INSTALL_PACKAGES` + the receiver. versionCode 3, versionName 1.2.
+
+**VM verification:** Kotlin UI (MainActivity + KeystoreHelper +
+InstallStatusReceiver) compiles clean with kotlinc 2.0.20 (one deprecation
+warning only: `getParcelableExtra(String)` — kept deliberately, the
+typed overload needs API 33+ and minSdk is 29). PackageInstaller
+session flow cannot run on the JVM; CI + on-device test are the gate.

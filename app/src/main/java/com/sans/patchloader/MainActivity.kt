@@ -1,8 +1,10 @@
 package com.sans.patchloader
 
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -308,11 +310,78 @@ class MainActivity : Activity() {
             )
             return
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        Thread {
+            try {
+                installViaSession(uri)
+            } catch (e: Throwable) {
+                // Session install failed before the confirmation UI — fall
+                // back to the plain VIEW intent (v1.0/v1.1 path).
+                log("Session install failed ($e) — trying the system installer directly")
+                runOnUiThread { installViaViewIntent(uri) }
+            }
+        }.start()
+    }
+
+    /**
+     * Installs the patched APK through a PackageInstaller session: the APK
+     * streams in 64 KB chunks, no content-URI handoff to another app.
+     * v1.1's ACTION_VIEW intent crashed instantly on tap on the Quest
+     * (nothing opened — the startActivity itself threw, most likely the
+     * Quest installer not resolving a MediaStore content:// APK URI).
+     * A session never hands a URI to anyone, so that failure mode is gone;
+     * it also streams a 1 GB APK instead of making the installer swallow
+     * a giant URI. The system still shows its normal install confirmation.
+     */
+    private fun installViaSession(uri: Uri) {
+        val installer = packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL
+        )
+        val sessionId = installer.createSession(params)
+        val session = installer.openSession(sessionId)
+        try {
+            contentResolver.openInputStream(uri)?.use { input ->
+                session.openWrite("patched", 0, -1).use { output ->
+                    val buf = ByteArray(65536)
+                    var n: Int
+                    while (input.read(buf).also { n = it } >= 0) {
+                        output.write(buf, 0, n)
+                    }
+                    session.fsync(output)
+                }
+            } ?: run {
+                log("Could not read the patched APK for install")
+                session.abandon()
+                return
+            }
+            val statusIntent = Intent("com.sans.patchloader.INSTALL_STATUS").apply {
+                setPackage(packageName)
+            }
+            val sender = PendingIntent.getBroadcast(
+                this, sessionId, statusIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
+            session.commit(sender.intentSender)
+            log("Install started — confirm on the system screen.")
+        } catch (e: Throwable) {
+            try { session.abandon() } catch (ignored: Throwable) { }
+            throw e
+        } finally {
+            try { session.close() } catch (ignored: Throwable) { }
         }
-        startActivity(intent)
+    }
+
+    /** v1.0/v1.1 fallback: hand the APK URI to the system installer. */
+    private fun installViaViewIntent(uri: Uri) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: Throwable) {
+            log("Installer would not open: $e")
+        }
     }
 }
