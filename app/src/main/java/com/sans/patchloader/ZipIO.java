@@ -368,6 +368,51 @@ public final class ZipIO {
         return crc.getValue();
     }
 
+    /**
+     * Streams one data-descriptor entry out of the APK, CRCs and deflates
+     * it into {@code outFile}, and returns {crc, uncompressedSize,
+     * compressedSize}. Nothing bigger than the 64 KB buffer is ever in
+     * RAM — v1.0's readEntryData()+deflate() pair held the whole entry
+     * (115 MB for libil2cpp.so) in memory twice.
+     */
+    public static long[] deflateEntryToFile(File apk, EntryMeta m, File outFile)
+            throws IOException {
+        CRC32 crc = new CRC32();
+        long uncompressed = 0;
+        long compressed = 0;
+        try (ZipFile zf = new ZipFile(apk)) {
+            java.util.zip.ZipEntry ze = zf.getEntry(m.name);
+            if (ze == null) throw new IOException("entry vanished: " + m.name);
+            try (InputStream in = zf.getInputStream(ze);
+                 FileOutputStream out = new FileOutputStream(outFile)) {
+                Deflater def = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
+                byte[] inBuf = new byte[65536];
+                byte[] outBuf = new byte[65536];
+                int n;
+                while ((n = in.read(inBuf)) >= 0) {
+                    crc.update(inBuf, 0, n);
+                    uncompressed += n;
+                    def.setInput(inBuf, 0, n);
+                    while (!def.needsInput()) {
+                        int d = def.deflate(outBuf);
+                        if (d <= 0) break;
+                        out.write(outBuf, 0, d);
+                        compressed += d;
+                    }
+                }
+                def.finish();
+                while (!def.finished()) {
+                    int d = def.deflate(outBuf);
+                    if (d <= 0) break;
+                    out.write(outBuf, 0, d);
+                    compressed += d;
+                }
+                def.end();
+            }
+        }
+        return new long[]{crc.getValue(), uncompressed, compressed};
+    }
+
     // ---------- low-level ----------
 
     private static int readU16(RandomAccessFile raf) throws IOException {

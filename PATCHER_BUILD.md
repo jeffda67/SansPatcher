@@ -155,3 +155,52 @@ no output APK produced, no crash.
 - `.github/workflows/android.yml` — builds the debug APK on push to main
 - `vm-test/` — VM verification harness (gitignored): compiled engine classes,
   test keystore, the verified test APK, baksmali diff outputs
+
+## Delivery (2026-12-04 ~20:54 EST)
+
+- Repo: https://github.com/jeffda67/SansPatcher (public, sans chose jeffda67).
+- Text files pushed via connector push-files, commit e8473363 (provider auto-added an empty "Initial commit" 24e2b87f first).
+- .github/workflows/android.yml + gradle-wrapper.jar + app/libs/smali-dexlib2-3.0.3.jar added via browser web UI (connector cannot push workflows/ or binaries). app/libs/.gitkeep added to create the dir.
+- CI run #4 GREEN 2026-12-04 ~20:53 EST (1m 22s). Runs #1–3 failed only because they ran before the jars landed.
+- APK: SansPatcher-debug.apk, 6,475,254 bytes, md5 a39b7be907aa99df00767189523a6114, package com.sans.patchloader v1.0, minSdk 29 / targetSdk 34, debug-signed. Delivered via https://buzzheavier.com/lmv76hqiqfhu (expires 2026-12-09).
+- On-device test pending: install, patch a Unity APK + .so, install patched APK, launch, multiplayer.
+
+## v1.1 — OOM crash fix (2026-12-04 ~21:10 EST)
+
+**The crash:** sans ran v1.0 on the Quest; the app died when patching was
+almost done (or done). Root cause, proven from the code + the GS APK's zip
+structure — two whole-file-in-memory bombs:
+
+1. `PatchEngine.md5()` / `sha256()` used `Files.readAllBytes()` on the
+   finished ~1.06 GB output APK, twice in a row. A 1 GB `byte[]` blows the
+   app heap even with `largeHeap`. This runs AFTER patch + sign complete —
+   exactly the "almost done" timing. The signed `patched.apk` was already
+   written to the app's cache (`cache/patch/patched.apk`) before the crash.
+2. Data-descriptor entries (54 of 125 in the GS APK, including
+   libil2cpp.so at 115 MB) were read whole + deflated whole in RAM during
+   the zip rewrite — same OOM shape mid-patch.
+
+And the crash was silent: `doPatch` caught `Exception` only, and
+`OutOfMemoryError` is an `Error`, so it escaped the catch and killed the
+app with no message.
+
+**Fix (v1.1):**
+- `md5`/`sha256` → streaming `DigestInputStream`, 64 KB buffer.
+- Data-descriptor branch → new `ZipIO.deflateEntryToFile()`: streams the
+  entry through CRC + Deflater into a temp file in workDir, then streams
+  the temp file into the writer. No whole-entry buffer anywhere.
+- `MainActivity.doPatch` catches `Throwable`, so any future failure lands
+  in the log instead of crashing the app.
+- versionCode 1 → 2, versionName 1.0 → 1.1.
+
+**VM verification (2026-12-04 ~21:10 EST, Temurin JDK 17.0.21.1):**
+engine + Kotlin UI compile clean; full GS APK patch run under `-Xmx256m`
+(phone-sized heap) → PATCH OK, output 1,058,283,282 bytes, md5
+0aedb8538f56500ea18421e089684d02. apksigner verifies, zipalign OK, badging
+com.fengu.gorillasoccer 452/13.6.2, 126 entries, payload .so STORED at
+offset 1058242560 (mod 16384 = 0), byte-identical, libil2cpp
+byte-identical, `__libloader_init` present in classes.dex (3 refs).
+
+**Recovery for the v1.0 run:** the finished patched APK may already be in
+the app's cache — with root:
+`su -c "cp /data/data/com.sans.patchloader/cache/patch/patched.apk /sdcard/Download/"`

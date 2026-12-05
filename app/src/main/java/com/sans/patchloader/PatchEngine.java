@@ -116,13 +116,22 @@ public final class PatchEngine {
                         continue;
                     }
                     if ((m.flags & 0x08) != 0) {
-                        // Data descriptor: recompress from the decompressed bytes.
-                        byte[] raw = ZipIO.readEntryData(inputApk, m);
-                        byte[] data = ZipIO.deflate(raw);
-                        writer.addEntry(m.name, ZipIO.METHOD_DEFLATED, ZipIO.crcOf(raw),
-                                raw.length, m.dosTime, m.dosDate, m.versionMadeBy,
-                                m.externalAttrs, ZipIO.ALIGN_DEFAULT,
-                                new java.io.ByteArrayInputStream(data), data.length);
+                        // Data descriptor: sizes are not in the headers, so the
+                        // entry must be decompressed and recompressed. v1.0 did
+                        // this with two whole-entry byte[]s in RAM — on a 1 GB
+                        // APK that OOM-crashes the app mid-patch (libil2cpp.so
+                        // alone is 115 MB). v1.1 streams it through a temp file
+                        // instead: deflate to disk once, then stream the temp
+                        // file into the writer. No whole-entry buffer anywhere.
+                        File tmp = new File(workDir, "dd-" + m.name.hashCode() + ".tmp");
+                        long[] info = ZipIO.deflateEntryToFile(inputApk, m, tmp);
+                        try (java.io.InputStream in = new java.io.FileInputStream(tmp)) {
+                            writer.addEntry(m.name, ZipIO.METHOD_DEFLATED, info[0],
+                                    info[1], m.dosTime, m.dosDate, m.versionMadeBy,
+                                    m.externalAttrs, ZipIO.ALIGN_DEFAULT, in, info[2]);
+                        } finally {
+                            tmp.delete();
+                        }
                         continue;
                     }
                     try (java.io.InputStream in = ZipIO.openEntryData(inputApk, m)) {
@@ -216,13 +225,27 @@ public final class PatchEngine {
     }
 
     private static String md5(File f) throws Exception {
-        return hex(java.security.MessageDigest.getInstance("MD5")
-                .digest(Files.readAllBytes(f.toPath())));
+        return hex(digestFile(f, "MD5"));
     }
 
     private static String sha256(File f) throws Exception {
-        return hex(java.security.MessageDigest.getInstance("SHA-256")
-                .digest(Files.readAllBytes(f.toPath())));
+        return hex(digestFile(f, "SHA-256"));
+    }
+
+    /**
+     * Streaming file digest. v1.0 used Files.readAllBytes() here — that
+     * loads the whole ~1 GB output APK into RAM twice (md5, then sha256)
+     * and OOM-crashes the app right after patching finishes, which is
+     * exactly the v1.0 crash: patch + sign complete, then dead.
+     */
+    private static byte[] digestFile(File f, String algorithm) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance(algorithm);
+        try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) >= 0) md.update(buf, 0, n);
+        }
+        return md.digest();
     }
 
     private static String hex(byte[] bytes) {

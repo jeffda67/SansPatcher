@@ -276,7 +276,11 @@ class MainActivity : Activity() {
             runOnUiThread { installButton.isEnabled = true }
         } catch (e: PatchEngine.PatchException) {
             log("Patch failed: ${e.message}")
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // Throwable, not just Exception: v1.0 died here on an
+            // OutOfMemoryError (an Error, not an Exception), which escaped
+            // the catch and crashed the whole app with no message. Now any
+            // failure lands in the log instead of killing the app.
             log("Patch failed: $e")
         }
     }
