@@ -1,0 +1,157 @@
+# Sans Patcher — build record
+
+**App:** Sans Patcher, package `com.sans.patchloader`, minSdk 29, targetSdk 34.
+**Scaffold:** `~/workspace/apk-patcher/` (app module + GitHub Actions workflow).
+**Status:** engine fully verified on the VM (see below). CI build is the
+remaining gate — the parent creates the repo and runs it. **On-device
+patching, install, and multiplayer are UNTESTED** (no Android on this VM);
+the user tests those on the Quest.
+
+## What it is
+
+A LibLoader-style patcher app for the Quest. Pick any Unity APK + any
+`.so` and it outputs an installable APK that loads the `.so` at launch.
+No root, no Termux, no Frida anywhere. One screen: [Pick APK], [Pick .so],
+lib-name field (auto-filled from the `.so` filename), [PATCH], progress
+log, [Install patched APK].
+
+## The patch (LibLoader's method, proven by our own builds)
+
+1. Load `classes.dex` (multidex: the dex containing
+   `Lcom/unity3d/player/UnityPlayerActivity`). If no dex contains it, the
+   engine refuses with **"not a Unity game"** and stops — no crash.
+2. If `UnityPlayerActivity` has no `<clinit>`, create one; otherwise
+   prepend the call. `<clinit>` calls static `__libloader_init()V`.
+3. `__libloader_init()V` calls `System.loadLibrary("<name>")` wrapped in a
+   try/catch for `UnsatisfiedLinkError` that returns silently — the same
+   documented deviation as the GSMods / DeepSeek / Timescale LibLoader
+   builds (a load failure must not crash the game at launch).
+4. The `.so` is added as a standard `lib/arm64-v8a/<filename>.so` entry,
+   STORED (not deflated), data offset 16 KB-aligned (what `zipalign -p 4`
+   does for `.so` entries; matters on Android 11+).
+5. Re-sign with apksig V1+V2+V3 using a key the app generates once on
+   first run and keeps in the AndroidKeyStore (RSA 2048, self-signed,
+   25-year validity — LibLoader's approach). Package name and versionCode
+   are never changed.
+
+The engine is pure Java (`PatchEngine.java`, `DexPatch.java`, `ZipIO.java`)
+so it compiles and runs on the VM for verification; the app calls the same
+code from Kotlin (`MainActivity.kt`, `KeystoreHelper.kt`). Zip handling is
+streaming — a 1 GB APK is never held in memory.
+
+## Auth / multiplayer — the fact
+
+**No auth bypass is built, because none is needed and none exists to
+add.** Gorilla Soccer never validates the signing cert and entitlement is
+by app ID, not signature — proven in
+`~/workspace/gorilla-soccer/ANTI_CHEAT_HUNT.md`. A re-signed patched APK
+joins multiplayer exactly like the original. The patcher must simply NOT
+break auth: it keeps the original package name and versionCode
+byte-for-byte (GS has a server version gate on versionCode 452) and
+re-signs with its own cert, exactly like LibLoader does.
+
+## Engine verification (VM, 2026-12-05)
+
+Input: `~/workspace/gorilla-soccer/GS_V452_resign.apk`
+(md5 `6c749074efbdb56e9aa29bbe01d937a0`) +
+`~/workspace/user/files/libiwannadevmygamebroplsworkkkkk.so`
+(md5 `e99e1af8ba917e72625432ded451ca19`).
+Output: `~/workspace/apk-patcher/vm-test/work/SansPatcher_Test.apk`
+(**1,058,283,282 bytes, md5 `b89d3373d37f43035832a511e03e1778`,
+sha256 `b581fd7ad7917ce979aa70501210509a80835d9678be856eb84e0f6c3068829e`**).
+
+Same checks as the GSMods / DeepSeek / Timescale LibLoader builds — all PASS:
+
+| Check | Result |
+|---|---|
+| dexdump: `<clinit>` → `__libloader_init()` → `loadLibrary("iwannadevmygamebroplsworkkkkk")`, try/catch `UnsatisfiedLinkError` | PASS — byte-identical shape to the proven builds |
+| baksmali diff, patched dex vs original | ONLY `com/unity3d/player/UnityPlayerActivity.smali` differs (the two new methods, nothing else) |
+| libil2cpp.so byte-identical | md5 `ed29d117123f8e480fa5678e74261bfa` |
+| Payload `.so` byte-identical inside the APK | md5 `e99e1af8ba917e72625432ded451ca19` |
+| Byte audit, whole APK | 125 → 126 entries. ADDED: payload `.so` + `META-INF/PATCHER.RSA/.SF`. REMOVED: original `META-INF/ERCIYUAN.RSA/.SF`. DIFFERING shared entries: only `classes.dex` + `META-INF/MANIFEST.MF` |
+| `.so` entry | STORED, data offset 1058242560, mod 16384 = 0 (same offset as the GSMods build) |
+| apksigner verify | Verifies, v3 scheme, 1 signer (same profile as the GSMods APK and the original under this apksigner) |
+| zipalign -c -p 4 | OK |
+| aapt badging | package `com.fengu.gorillasoccer`, versionCode `452`, versionName `13.6.2` |
+
+**Negative test:** QuestLoader APK (`~/workspace/user/files/QuestLoader__2.apk`,
+no `UnityPlayerActivity`) → clean refusal:
+`PatchException: not a Unity game — no UnityPlayerActivity found in any dex`,
+no output APK produced, no crash.
+
+## App verification (VM, 2026-12-05)
+
+- Engine Java compiles with `javac` (Temurin JDK 17) against the exact
+  dependency jars the app uses.
+- Kotlin UI (`MainActivity.kt`, `KeystoreHelper.kt`) compiles cleanly with
+  kotlinc 2.0.20 against `android.jar` (API 34) + the bundled dexlib2 jar +
+  guava + jsr305 + apksig + the compiled engine classes. Zero errors.
+- **Full Gradle build could NOT run on this VM:** the Gradle daemon's
+  client↔daemon socket channel is broken in this sandbox (daemon starts
+  healthy and listens, but the client reads a garbage type tag 109 within
+  9 ms and the daemon never logs an accepted connection; a raw Python
+  loopback probe reaches the daemon fine). This is a VM environment quirk,
+  not a build-script defect — GitHub Actions runners have a working
+  loopback. CI is the gate for the full build.
+
+## Dependencies — one trap, fixed
+
+- **dexlib2 3.0.3 is NOT a published Maven artifact.** `org.smali:dexlib2:3.0.3`
+  404s on Maven Central; the 3.0.3 jar only ships inside the Android SDK
+  cmdline-tools tree, relocated to `com.android.tools.smali.dexlib2`.
+  `org.smali:dexlib2:2.5.2` exists on Central but is the old `org.jf.dexlib2`
+  package — NOT API-compatible with this engine. So the jar is bundled in
+  the repo at `app/libs/smali-dexlib2-3.0.3.jar` (md5
+  `01764b40906bb60e1ac6ac51ec40218f`, copied from the SDK tree) and declared
+  with `files("libs/smali-dexlib2-3.0.3.jar")`. Do not "fix" it to a Maven
+  coordinate without rewriting `DexPatch.java`.
+- dexlib2's runtime deps are declared explicitly: guava
+  (`com.google.guava:guava:32.1.2-android`) + jsr305
+  (`com.google.code.findbugs:jsr305:3.0.2`). Verified the dexlib2 jar only
+  references `com/google/*`, `javax/annotation/*`, and its own packages.
+- apksig (`com.android.tools.build:apksig:8.5.2`, Google Maven) — POM
+  verified, zero dependencies, self-contained.
+- AGP 8.5.2 + Kotlin plugin 2.0.20 — POMs verified on Google Maven /
+  Maven Central (both 200).
+
+## Usage (on the Quest)
+
+1. Install Sans Patcher (debug APK from the CI artifact).
+2. Pick the game APK, pick the `.so`. The lib name fills itself in.
+3. Tap PATCH. Wait — a 1 GB APK takes a while on-device.
+4. The output lands in Downloads as `<apk>_patched.apk`. Tap Install.
+5. **Uninstall the original game first** — Android refuses to install over
+   a differently-signed same-package APK.
+6. If the installer is blocked, the app sends you to Settings to allow
+   "install unknown apps" for Sans Patcher, then tap Install again.
+
+## v1 limits
+
+- Unity games only (`UnityPlayerActivity` present). Non-Unity APKs get the
+  plain "not a Unity game" message.
+- arm64-v8a `.so` only (GS is arm64-only).
+- No ZIP64, no encrypted APK entries.
+- The output APK is signed with the app's own key (generated once, kept in
+  the AndroidKeyStore) — a different key per device, which is fine: the
+  game never validates the cert.
+
+## What is UNTESTED
+
+- The GitHub Actions CI build (green build = the deliverable). The parent
+  creates the repo and runs it.
+- On-device patching (speed on a 1 GB APK, memory), install, launch, and
+  multiplayer on the Quest. The user tests it.
+- Whether the app's keystore generation works on the Quest's AndroidKeyStore
+  (standard API, but unproven on-device).
+
+## Files
+
+- `app/src/main/java/com/sans/patchloader/PatchEngine.java` — orchestration + apksig signing + JVM `main` (VM testing)
+- `app/src/main/java/com/sans/patchloader/DexPatch.java` — programmatic dex edit (dexlib2)
+- `app/src/main/java/com/sans/patchloader/ZipIO.java` — streaming zip reader/writer, 4-byte / 16 KB alignment
+- `app/src/main/java/com/sans/patchloader/MainActivity.kt` — one-screen UI + patch flow + install
+- `app/src/main/java/com/sans/patchloader/KeystoreHelper.kt` — AndroidKeyStore RSA key, generated once
+- `app/libs/smali-dexlib2-3.0.3.jar` — bundled dexlib2 (see Dependencies)
+- `.github/workflows/android.yml` — builds the debug APK on push to main
+- `vm-test/` — VM verification harness (gitignored): compiled engine classes,
+  test keystore, the verified test APK, baksmali diff outputs
